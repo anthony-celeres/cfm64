@@ -16,16 +16,17 @@ Traditional shuffling creates two scaling bottlenecks:
 
 | | Fisher-Yates Shuffle | CFM64 |
 |---|---|---|
-| **Shuffle memory** | O(N) — 8 GB for 1B samples | **O(1) — 24 bytes** |
-| **Disk seeks per epoch** | N random seeks | **N / block_size** sequential reads |
+| **Order generation** | O(N) stored sample indices | O(1) state for computing block IDs |
+| **Logical reads per epoch** | One request per sample with a per-sample reader | One contiguous request per block |
 | **Epoch initialisation** | O(N) permutation | **O(1) key derivation** |
-| **Checkpoint size** | ~8 GB shuffle state | **24 bytes** |
-| **Distributed sync** | Broadcast O(N) array | **Zero sync** (same seed) |
+| **Checkpoint contents** | Depends on the sampler | Shuffle settings, dataset layout identity and next delivery position |
 
 ## How It Works
 
-CFM64 replaces the O(N) permutation array with a **two-level Feistel network**
-that computes shuffled indices on the fly:
+The index-only shuffler uses Feistel permutations for both levels. The training
+loader uses Feistel for block order and defaults to a seeded NumPy permutation
+inside each block. Its memory includes the block index, prefetched records and
+the current block's offsets.
 
 ```
 Level 1 — Block Order               Level 2 — Intra-Block
@@ -63,7 +64,7 @@ from cfm64 import CFM64Shuffle
 shuffler = CFM64Shuffle(dataset_size=100_000, block_size=1024, seed=42)
 
 for epoch in range(100):
-    shuffler.set_epoch(epoch)                    # O(1) — 24-byte state change
+    shuffler.set_epoch(epoch)
     for block_id, offset, global_idx in shuffler:
         sample = dataset[global_idx]
 ```
@@ -80,7 +81,28 @@ for epoch in range(100):
     loader.set_epoch(epoch)
     for batch in loader:
         train(batch)
+loader.shutdown()
 ```
+
+The loader opens the corpus read-only. When the directory is writable, it caches
+block boundaries, counts and validation metadata. Plain text uses LF-delimited
+records, preserving the original bytes including CRLF. Files ending in
+`.csv` support comma-separated fields, double-quote escaping and multiline
+records. Pass `record_format="text"` or `"csv"` to override detection. A record
+larger than the block budget occupies its own block.
+
+To resume training, save `loader.get_state()` alongside the model after a
+completed training step. Construct `CFM64Loader.from_checkpoint(state, dataset)`
+and iterate it directly. Calling `set_epoch()` starts that epoch from its first
+record. A checkpoint after the final batch restores an empty remainder. Record
+order is reproducible with the same data, settings and software. Applications
+using stochastic transforms must also manage their transform state.
+
+New checkpoints record the shuffle order version. Older loader checkpoints
+restart at the saved epoch boundary using legacy key derivation and the supplied
+dataset layout. Older three-value shuffler checkpoints recover the saved order
+with the default four rounds. Their sole saved seed becomes the base for later
+epochs. Existing block indexes are rebuilt on first use.
 
 ### Tuning the block size to your storage
 

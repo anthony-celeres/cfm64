@@ -3,18 +3,15 @@ CFM64 — Celeres-Feistel Mix 64
 
 Constant-memory shuffling and I/O-efficient data loading for deep learning.
 
-CFM64 replaces traditional O(N) Fisher-Yates shuffling with an O(1) Feistel
-permutation, enabling block-sequential disk access patterns while preserving
-statistical shuffle quality. The result: 24 bytes of shuffle state instead of
-gigabytes, fewer disk seeks, and instant epoch transitions.
+CFM64 computes the block visit order from the seed and epoch in constant state.
+The standalone shuffler yields positions. The training loader reads text records
+and hands their batches to its caller.
 
 Architecture
 ------------
-Buffer-free and two-level. Fixed 7 MB I/O blocks (benchmarked via fio) are the
-unit of both transfer and shuffling: a Level-1 Feistel permutation randomises
-the block visit order on disk, and a Level-2 Feistel permutation shuffles the
-items within each loaded block before they are emitted as batches. Peak memory
-stays proportional to a single block, independent of dataset size.
+The loader reads contiguous blocks and shuffles records inside each block with
+a seeded NumPy permutation by default. Its memory includes a per-block index,
+block buffers, and the current batch.
 
 Quick Start
 -----------

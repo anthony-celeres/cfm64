@@ -75,6 +75,11 @@ class SplitMix64:
         """Derive a child key.  Alias for ``hash(base_key, index)``."""
         return int(_NativeSplitMix64.derive_key(base_key & _U64, index & _U64))
 
+    @staticmethod
+    def epoch_key(base_seed: int, epoch: int) -> int:
+        """Mix the seed before combining it with the epoch to distinguish their roles."""
+        return SplitMix64.derive_key(SplitMix64.hash(0, base_seed), epoch)
+
 
 # ---------------------------------------------------------------------------
 # Feistel Permutation
@@ -212,7 +217,7 @@ class CFM64Shuffle:
 
     __slots__ = (
         "_native", "dataset_size", "block_size", "seed", "base_seed", "rounds",
-        "num_blocks", "last_block_size",
+        "num_blocks", "last_block_size", "_order_version",
     )
 
     def __init__(
@@ -221,6 +226,7 @@ class CFM64Shuffle:
         seed: int = 42, rounds: int = 4,
     ) -> None:
         self.base_seed = seed
+        self._order_version = 2
         self._init(dataset_size, block_size, seed, rounds)
 
     def _init(
@@ -228,6 +234,8 @@ class CFM64Shuffle:
         dataset_size: int, block_size: int = 1024,
         seed: int = 42, rounds: int = 4,
     ) -> None:
+        if block_size <= 0 or dataset_size < 0 or rounds <= 0:
+            raise ValueError("Require block_size and rounds > 0 and dataset_size >= 0")
         self.dataset_size = dataset_size
         self.block_size = block_size
         self.seed = seed
@@ -238,7 +246,7 @@ class CFM64Shuffle:
         if self.last_block_size == 0 and dataset_size > 0:
             self.last_block_size = block_size
         self._native = _NativeBlockShuffle(
-            dataset_size, block_size, seed, rounds,
+            dataset_size, block_size, seed & _U64, rounds,
         )
 
     # -- Level 1: block order -----------------------------------------------
@@ -292,15 +300,27 @@ class CFM64Shuffle:
 
     def set_epoch(self, epoch: int) -> None:
         """Derive a new shuffle order for *epoch*.  O(1) operation."""
-        new_seed = SplitMix64.derive_key(self.base_seed, epoch)
+        derive = SplitMix64.epoch_key if self._order_version == 2 else SplitMix64.derive_key
+        new_seed = derive(self.base_seed, epoch)
         self._init(self.dataset_size, self.block_size, new_seed, self.rounds)
 
-    def get_state(self) -> tuple[int, int, int]:
-        """Return minimal checkpoint state (24 bytes)."""
-        return (self.seed, self.dataset_size, self.block_size)
+    def get_state(self) -> dict:
+        """Save the effective key for this order and the base key for later epochs."""
+        return {"seed": self.seed, "base_seed": self.base_seed, "rounds": self.rounds,
+                "dataset_size": self.dataset_size, "block_size": self.block_size,
+                "order_version": self._order_version}
 
     @classmethod
-    def from_state(cls, state: tuple[int, int, int]) -> CFM64Shuffle:
-        """Restore a shuffler from checkpoint state."""
-        seed, dataset_size, block_size = state
-        return cls(dataset_size, block_size, seed)
+    def from_state(cls, state: dict | tuple[int, int, int]) -> CFM64Shuffle:
+        """Legacy triples reproduce the saved order using their sole stored seed."""
+        if not isinstance(state, dict):
+            seed, dataset_size, block_size = state
+            shuffler = cls(dataset_size, block_size, seed)
+            shuffler._order_version = 1
+            return shuffler
+        if state["order_version"] not in (1, 2):
+            raise ValueError("Unsupported shuffle order version")
+        shuffler = cls(state["dataset_size"], state["block_size"], state["seed"], state["rounds"])
+        shuffler.base_seed = state["base_seed"]
+        shuffler._order_version = state["order_version"]
+        return shuffler

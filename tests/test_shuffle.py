@@ -191,6 +191,26 @@ class TestCFM64Shuffle:
         s2 = CFM64Shuffle.from_state(state)
         assert s1.get_shuffled_indices() == s2.get_shuffled_indices()
 
+    def test_restore_preserves_current_and_future_epochs(self):
+        shuffler = CFM64Shuffle(97, block_size=8, seed=42, rounds=6)
+        shuffler.set_epoch(3)
+        restored = CFM64Shuffle.from_state(shuffler.get_state())
+        assert shuffler.get_shuffled_indices() == restored.get_shuffled_indices()
+        shuffler.set_epoch(4)
+        restored.set_epoch(4)
+        assert shuffler.get_shuffled_indices() == restored.get_shuffled_indices()
+
+    def test_seed_and_epoch_have_distinct_roles(self):
+        a = CFM64Shuffle(97, 8, 42)
+        b = CFM64Shuffle(97, 8, 43)
+        a.set_epoch(0)
+        b.set_epoch(1)
+        assert a.get_shuffled_indices() != b.get_shuffled_indices()
+
+    def test_legacy_triple_preserves_current_order(self):
+        assert (CFM64Shuffle.from_state((42, 97, 8)).get_shuffled_indices()
+                == CFM64Shuffle(97, 8, 42).get_shuffled_indices())
+
     def test_last_block_handles_remainder(self):
         shuffler = CFM64Shuffle(dataset_size=105, block_size=10, seed=42)
         assert shuffler.num_blocks == 11

@@ -1,5 +1,8 @@
 """Tests for the buffer-free CFM64Loader."""
 
+import json
+import os
+
 import pytest
 
 from cfm64.datasets import BlockDataset, TextBlockDataset
@@ -185,3 +188,134 @@ class TestCFM64LoaderIOStats:
         ds = TextBlockDataset(str(path), block_size_bytes=2 * 1024 * 1024)
         loader = CFM64Loader(ds, batch_size=8, seed=0)
         assert loader.get_io_stats()["block_size_mb"] == 2.0
+
+
+class TestCritique2HybridShuffle:
+    """Verifies Critique 2 resolution: Hybrid intra-block shuffling."""
+
+    def test_hybrid_mode_is_default(self, text_dataset):
+        loader = CFM64Loader(text_dataset, batch_size=16)
+        assert loader.intra_shuffle == "hybrid"
+        assert loader.get_state()["intra_shuffle"] == "hybrid"
+
+    def test_hybrid_mode_preserves_bijection(self, text_dataset):
+        loader = CFM64Loader(text_dataset, batch_size=16, intra_shuffle="hybrid", seed=123)
+        seen = []
+        for batch_data, _ in loader:
+            seen.extend(batch_data.flatten().tolist())
+        assert sorted(seen) == list(range(200))
+
+    def test_feistel_mode_ablation(self, text_dataset):
+        loader = CFM64Loader(text_dataset, batch_size=16, intra_shuffle="feistel", seed=123)
+        assert loader.intra_shuffle == "feistel"
+        seen = []
+        for batch_data, _ in loader:
+            seen.extend(batch_data.flatten().tolist())
+        assert sorted(seen) == list(range(200))
+
+    def test_checkpoint_restores_intra_shuffle_mode(self, text_dataset):
+        loader = CFM64Loader(text_dataset, batch_size=16, intra_shuffle="feistel", seed=77)
+        state = loader.get_state()
+        restored = CFM64Loader.from_checkpoint(state, text_dataset)
+        assert restored.intra_shuffle == "feistel"
+
+
+@pytest.mark.parametrize("block_mode", ["feistel", "fisher_yates"])
+@pytest.mark.parametrize("intra_mode", ["hybrid", "feistel"])
+def test_every_checkpoint_reproduces_remaining_records(tmp_path, block_mode, intra_mode):
+    path = tmp_path / "labeled.csv"
+    records = [f'{i},"duplicate\ntext",{i % 2}\r\n'.encode() for i in range(23)]
+    contents = b"id,text,label\r\n" + b"".join(records)
+    path.write_bytes(contents)
+    dataset = TextBlockDataset(path, has_header=True, block_size_bytes=90)
+    loader = CFM64Loader(dataset, batch_size=5, rounds=6,
+                         intra_shuffle=intra_mode, block_shuffle=block_mode)
+    loader.set_epoch(3)
+    states = [loader.get_state()]
+    batches = []
+    try:
+        for batch in loader:
+            batches.append(batch)
+            states.append(loader.get_state())
+        assert sorted(r for batch in batches for r in batch) == sorted(records)
+        assert len(batches[-1]) == 3
+        for delivered, state in enumerate(states):
+            restored = CFM64Loader.from_checkpoint(json.loads(json.dumps(state)), dataset)
+            try:
+                assert restored.rounds == 6
+                assert list(restored) == batches[delivered:]
+                restored.set_epoch(3)
+                assert list(restored) == batches
+            finally:
+                restored.shutdown()
+        assert path.read_bytes() == contents
+    finally:
+        loader.shutdown()
+
+
+def test_checkpoint_rejects_same_count_different_layout(tmp_path):
+    path = tmp_path / "rows.txt"
+    path.write_bytes(b"123\n" * 20)
+    loader = CFM64Loader(TextBlockDataset(path, block_size_bytes=12))
+    try:
+        other = TextBlockDataset(path, block_size_bytes=24)
+        with pytest.raises(ValueError, match="layout"):
+            CFM64Loader.from_checkpoint(loader.get_state(), other)
+    finally:
+        loader.shutdown()
+
+
+def test_checkpoint_accepts_identical_copy_and_rejects_changed_label(tmp_path):
+    original = tmp_path / "original.csv"
+    copy = tmp_path / "copy.csv"
+    original.write_bytes(b"one,0\ntwo,1\n")
+    copy.write_bytes(original.read_bytes())
+    loader = CFM64Loader(TextBlockDataset(original), batch_size=1)
+    try:
+        active = iter(loader)
+        next(active)
+        state = loader.get_state()
+        restored = CFM64Loader.from_checkpoint(state, TextBlockDataset(copy))
+        try:
+            assert list(restored) == list(active)
+        finally:
+            restored.shutdown()
+        copy.write_bytes(b"one,0\ntwo,2\n")
+        # A fresh cache lookup must index this version even on coarse-timestamp filesystems.
+        os.utime(copy, (1_700_000_000, 1_700_000_000))
+        with pytest.raises(ValueError, match="layout"):
+            CFM64Loader.from_checkpoint(state, TextBlockDataset(copy))
+    finally:
+        loader.shutdown()
+
+
+def test_interleaved_iterators_do_not_overwrite_latest_checkpoint():
+    ds = _IntBlockStub(20, 4)
+    loader = CFM64Loader(ds, batch_size=3)
+    try:
+        first = iter(loader)
+        next(first)
+        loader.set_epoch(2)
+        second = iter(loader)
+        next(second)
+        checkpoint = loader.get_state()
+        list(first)
+        assert loader.get_state() == checkpoint
+        restored = CFM64Loader.from_checkpoint(checkpoint, ds)
+        try:
+            assert [b.tolist() for b in restored] == [b.tolist() for b in second]
+        finally:
+            restored.shutdown()
+    finally:
+        loader.shutdown()
+
+
+def test_legacy_loader_checkpoint_starts_at_epoch_boundary():
+    ds = _IntBlockStub(37, 7)
+    state = {"seed": 42, "epoch": 3, "dataset_size": 37, "batch_size": 5}
+    loader = CFM64Loader.from_checkpoint(state, ds)
+    try:
+        assert loader.get_state()["order_version"] == 1
+        assert sorted(value for batch in loader for value in batch.tolist()) == list(range(37))
+    finally:
+        loader.shutdown()
