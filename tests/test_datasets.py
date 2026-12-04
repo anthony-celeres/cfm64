@@ -1,6 +1,7 @@
 """Tests for cfm64.datasets — BlockDataset, TextBlockDataset."""
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -201,6 +202,72 @@ class TestTextBlockDataset:
         assert ds.num_blocks == 0
 
 
+def test_missing_source_creates_no_index(tmp_path):
+    path = tmp_path / "missing.txt"
+    with pytest.raises(FileNotFoundError):
+        TextBlockDataset(path)
+    assert not (tmp_path / "missing.txt.idx.txt").exists()
+
+
+@pytest.mark.parametrize("damage", ["truncate", "count", "header", "gap"])
+def test_incomplete_or_invalid_index_is_rebuilt(tmp_path, damage):
+    path = tmp_path / "rows.txt"
+    original = b"row\n" * 64
+    path.write_bytes(original)
+    before = TextBlockDataset(path, block_size_bytes=16)
+    index = Path(str(path) + ".idx.txt")
+    lines = index.read_bytes().splitlines(keepends=True)
+    if damage == "truncate":
+        lines = lines[:3]
+    elif damage == "count":
+        lines[1] = b"0,16,1\n"
+    elif damage == "gap":
+        lines[2] = b"17,32,4\n"
+    else:
+        lines[0] = b"# CFM64_BLOCK_INDEX v2\n"
+    index.write_bytes(b"".join(lines))
+    after = TextBlockDataset(path, block_size_bytes=16)
+    assert after.block_table == before.block_table
+    assert len(after) == 64
+    assert path.read_bytes() == original
+
+
+def test_block_size_cache_key_uses_exact_value(tmp_path):
+    path = tmp_path / "sizes.txt"
+    path.write_bytes(b"row\n" * 64)
+    assert TextBlockDataset(path, block_size_bytes=128).num_blocks == 2
+    assert TextBlockDataset(path, block_size_bytes=12).num_blocks == 22
+
+
+@pytest.mark.parametrize(("name", "header", "rows"), [
+    ("rows.txt", b"", [b"a\rb\r\n", b"\n", b"last"]),
+    ("rows.csv", b'\xef\xbb\xbf"multi\nline",label\r\n', [
+        b'"same, ""quoted""\r\ntext",1\r\n', b'"same, ""quoted""\r\ntext",2\n',
+        b'a,""\r', b'b,"x\ry"\r', b'end,3',
+    ]),
+])
+def test_record_boundaries_roundtrip_raw_bytes(tmp_path, name, header, rows):
+    path = tmp_path / name
+    original = header + b"".join(rows)
+    path.write_bytes(original)
+    ds = TextBlockDataset(path, has_header=bool(header), block_size_bytes=8)
+    assert len(ds) == len(rows)
+    assert [r for block in range(ds.num_blocks) for r in ds.load_block(block)] == rows
+    assert all(end - start <= 8 or count == 1 for start, end, count in ds.block_table)
+    ds.close()
+    assert ds.load_block(0)[0] == rows[0]
+    ds.close()
+    assert path.read_bytes() == original
+
+
+def test_unterminated_csv_fails_before_index_publication(tmp_path):
+    path = tmp_path / "broken.csv"
+    path.write_bytes(b'id,text\n1,"broken\n')
+    with pytest.raises(ValueError, match="Unterminated"):
+        TextBlockDataset(path, has_header=True)
+    assert not Path(str(path) + ".idx.txt").exists()
+
+
 # ---------------------------------------------------------------------------
 # Configurable block size (auto-fio integration)
 # ---------------------------------------------------------------------------
@@ -263,3 +330,30 @@ class TestConfigurableBlockSize:
         self._write_lines(path, 3)
         with pytest.raises(TypeError, match="must be an int"):
             TextBlockDataset(path, block_size_bytes=bad)
+
+
+class TestCritique1BoundedMemory:
+    """Verifies Critique 1 resolution: block index table is O(num_blocks), NOT O(N)."""
+
+    def test_bounded_memory_for_large_line_count(self, tmp_path):
+        path = str(tmp_path / "large_lines.txt")
+        n_lines = 10_000
+        with open(path, "w", newline="") as f:
+            for i in range(n_lines):
+                f.write(f"sample_line_data_{i}\n")
+
+        ds = TextBlockDataset(path)  # Default 7MB blocks
+        # 10,000 short lines is ~200 KB — well within one 7MB block
+        assert ds.num_blocks == 1
+        assert len(ds) == n_lines
+        # Bounded index: only 1 entry in block_table and block_offsets, NOT 10,000!
+        assert len(ds.block_table) == 1
+        assert len(ds.block_offsets) == 1
+        assert len(ds.offsets) == 1
+        assert ds.block_table[0][2] == n_lines
+
+        # Verify load_block dynamically parses all 10,000 lines
+        items = ds.load_block(0)
+        assert len(items) == n_lines
+        assert items[0] == b"sample_line_data_0\n"
+        assert items[-1] == b"sample_line_data_9999\n"
