@@ -76,6 +76,46 @@ class TestFeistelPermutation:
         perm = FeistelPermutation(key=42, domain_size=0)
         assert perm.permute(0) == 0
 
+    @pytest.mark.parametrize("n", [1, 17, 1000, 20000, 65537])
+    def test_permute_range_matches_permute(self, n):
+        perm = FeistelPermutation(key=42, domain_size=n)
+        ranged = perm.permute_range(n)
+        ranged_u32 = perm.permute_range_u32(n)
+        assert len(ranged) == n
+        assert ranged_u32.dtype == np.uint32
+        assert np.array_equal(ranged.astype(np.uint32), ranged_u32)
+        assert set(ranged.tolist()) == set(range(n))
+        assert ranged[:16].tolist() == [perm.permute(i) for i in range(min(n, 16))]
+        if n > 10:
+            sub = perm.permute_range(5, start=3)
+            assert sub.tolist() == [perm.permute(i) for i in range(3, 8)]
+
+    def test_opencl_matches_cpp(self):
+        pytest.importorskip("pyopencl")
+        from cfm64.opencl import OpenCLFeistelPermutation
+
+        n = 20_000
+        cpp_perm = FeistelPermutation(key=42, domain_size=n)
+        cl_perm = OpenCLFeistelPermutation(key=42, domain_size=n)
+        assert np.array_equal(
+            cl_perm.permute_range(n, dtype="uint64"),
+            cpp_perm.permute_range(n).astype(np.uint64),
+        )
+        assert np.array_equal(
+            cl_perm.permute_range(n, dtype="uint32"),
+            cpp_perm.permute_range_u32(n),
+        )
+
+        gpu_perm = FeistelPermutation(key=42, domain_size=n, device="gpu")
+        auto_perm = FeistelPermutation(key=42, domain_size=n, device="auto")
+        assert np.array_equal(gpu_perm.permute_range_u32(n), cpp_perm.permute_range_u32(n))
+        assert np.array_equal(auto_perm.permute_range_u32(n), cpp_perm.permute_range_u32(n))
+        assert gpu_perm.permute_compute(n) == cpp_perm.permute_compute(n)
+
+    def test_invalid_device_rejected(self):
+        with pytest.raises(ValueError):
+            FeistelPermutation(key=42, domain_size=100, device="tpu")
+
 
 class TestFeistelStatisticalQuality:
     """Empirical evidence for the 'high-quality statistical mixing' claim.

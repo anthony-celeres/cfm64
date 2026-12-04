@@ -94,15 +94,40 @@ class FeistelPermutation:
         *N* — total number of elements to permute.
     rounds : int
         Number of Feistel rounds (default 4; minimum 4 recommended).
+    device : str
+        Execution backend for range permutations: ``"cpu"`` (default, C++
+        persistent thread pool), ``"gpu"`` (OpenCL), or ``"auto"`` (uses
+        OpenCL for large ranges when available, falling back to CPU).
     """
 
-    __slots__ = ("_native", "domain_size", "key", "rounds")
+    __slots__ = ("_native", "_opencl", "domain_size", "key", "rounds", "device")
 
-    def __init__(self, key: int, domain_size: int, rounds: int = 4) -> None:
+    def __init__(
+        self,
+        key: int,
+        domain_size: int,
+        rounds: int = 4,
+        device: str = "cpu",
+    ) -> None:
+        if device not in ("cpu", "gpu", "auto"):
+            raise ValueError(f"device must be 'cpu', 'gpu', or 'auto' (got {device!r})")
         self._native = _NativeFeistelPermutation(key & _U64, domain_size, rounds)
         self.domain_size = domain_size
         self.key = key & _U64
         self.rounds = rounds
+        self.device = device
+        self._opencl = None
+
+        if device in ("gpu", "auto"):
+            try:
+                from cfm64.opencl import OpenCLFeistelPermutation
+
+                self._opencl = OpenCLFeistelPermutation(self.key, domain_size, rounds)
+            except Exception as exc:
+                if device == "gpu":
+                    raise RuntimeError(
+                        "OpenCL GPU backend requested (device='gpu'), but initialization failed."
+                    ) from exc
 
     def permute(self, index: int) -> int:
         """Map *index* → permuted index (cycle walking for out-of-range)."""
@@ -115,6 +140,39 @@ class FeistelPermutation:
     def permute_batch(self, indices: np.ndarray) -> np.ndarray:
         """Vectorized batch permutation."""
         return np.asarray(self._native.permute_batch(indices), dtype=np.int64)
+
+    def _use_opencl(self, count: int) -> bool:
+        if self._opencl is None:
+            return False
+        if self.device == "gpu":
+            return True
+        # device == "auto": C++ thread pool is faster below ~500k; GPU wins above.
+        return count >= 500_000
+
+    def permute_range(self, count: int, start: int = 0) -> np.ndarray:
+        """Vectorized permutation of contiguous indices ``[start, start + count)``."""
+        if self._use_opencl(count):
+            assert self._opencl is not None
+            return self._opencl.permute_range(count, start, dtype="uint64").astype(np.int64)
+        return np.asarray(self._native.permute_range(count, start), dtype=np.int64)
+
+    def permute_range_u32(self, count: int, start: int = 0) -> np.ndarray:
+        """Vectorized uint32 permutation of ``[start, start + count)`` for N < 2^32."""
+        if self._use_opencl(count):
+            assert self._opencl is not None
+            return self._opencl.permute_range(count, start, dtype="uint32")
+        return np.asarray(self._native.permute_range_u32(count, start), dtype=np.uint32)
+
+    def permute_compute(self, count: int, start: int = 0) -> int:
+        """Compute all ``count`` permutations without allocating an O(N) output array."""
+        if self._use_opencl(count):
+            assert self._opencl is not None
+            return self._opencl.permute_compute(count, start)
+        return int(self._native.permute_compute(count, start))
+
+    def state_bytes(self) -> int:
+        """Return actual live C++ state size in bytes for this permutation object."""
+        return int(self._native.state_bytes())
 
 
 # ---------------------------------------------------------------------------

@@ -12,10 +12,117 @@
  *   cmake --build .
  */
 
+#include <algorithm>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/numpy.h>
 #include <cfm64/cfm64.hpp>
+
+namespace {
+
+class PersistentThreadPool {
+public:
+    static PersistentThreadPool& instance() {
+        static PersistentThreadPool pool;
+        return pool;
+    }
+
+    unsigned total_threads() const noexcept {
+        return static_cast<unsigned>(workers_.size()) + 1u;
+    }
+
+    template <typename Fn>
+    void parallel_for(size_t count, Fn&& fn) {
+        const unsigned n_threads = total_threads();
+        if (n_threads <= 1 || count == 0) {
+            fn(0, count);
+            return;
+        }
+
+        const size_t chunk = (count + n_threads - 1) / n_threads;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            task_ = [&](unsigned tid) {
+                const size_t lo = static_cast<size_t>(tid) * chunk;
+                if (lo < count) {
+                    const size_t hi = std::min(lo + chunk, count);
+                    fn(lo, hi);
+                }
+            };
+            remaining_ = workers_.size();
+            ++generation_;
+        }
+        cv_.notify_all();
+
+        // Calling thread executes chunk 0
+        const size_t hi0 = std::min(chunk, count);
+        fn(0, hi0);
+
+        std::unique_lock<std::mutex> lock(mtx_);
+        done_cv_.wait(lock, [this]() { return remaining_ == 0; });
+    }
+
+private:
+    PersistentThreadPool() {
+        unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0) hw = 4;
+        unsigned n_threads = std::min(hw, 16u);
+        for (unsigned i = 1; i < n_threads; ++i) {
+            workers_.emplace_back([this, i]() { worker_loop(i); });
+        }
+    }
+
+    ~PersistentThreadPool() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            stop_ = true;
+            ++generation_;
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    void worker_loop(unsigned tid) {
+        size_t seen_gen = 0;
+        while (true) {
+            std::function<void(unsigned)> local_task;
+            {
+                std::unique_lock<std::mutex> lock(mtx_);
+                cv_.wait(lock, [this, &seen_gen]() {
+                    return stop_ || generation_ != seen_gen;
+                });
+                if (stop_) return;
+                seen_gen = generation_;
+                local_task = task_;
+            }
+            local_task(tid);
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (--remaining_ == 0) {
+                    done_cv_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::function<void(unsigned)> task_;
+    size_t generation_ = 0;
+    size_t remaining_ = 0;
+    bool stop_ = false;
+};
+
+} // namespace
 
 namespace py = pybind11;
 
@@ -76,16 +183,91 @@ Args:
         .def("permute", &cfm64::FeistelPermutation::permute, py::arg("index"))
         .def("permute_batch", [](const cfm64::FeistelPermutation& self, py::array_t<size_t> indices) {
             auto buf = indices.unchecked<1>();
-            auto result = py::array_t<size_t>(buf.shape(0));
+            const py::ssize_t n = buf.shape(0);
+            auto result = py::array_t<size_t>(n);
             auto res_buf = result.mutable_unchecked<1>();
-            for (py::ssize_t i = 0; i < buf.shape(0); ++i) {
-                res_buf(i) = self.permute(buf(i));
+            const size_t* in_ptr = buf.data(0);
+            size_t* out_ptr = res_buf.mutable_data(0);
+            {
+                py::gil_scoped_release release;
+                for (py::ssize_t i = 0; i < n; ++i) {
+                    out_ptr[i] = self.permute(in_ptr[i]);
+                }
             }
             return result;
         }, py::arg("indices"))
+        .def("permute_range", [](const cfm64::FeistelPermutation& self, size_t count, size_t start) {
+            auto result = py::array_t<size_t>(static_cast<py::ssize_t>(count));
+            size_t* out_ptr = result.mutable_unchecked<1>().mutable_data(0);
+            {
+                py::gil_scoped_release release;
+                constexpr size_t kParallelThreshold = 16384;
+                if (count >= kParallelThreshold) {
+                    PersistentThreadPool::instance().parallel_for(count, [&](size_t lo, size_t hi) {
+                        for (size_t i = lo; i < hi; ++i) {
+                            out_ptr[i] = self.permute(start + i);
+                        }
+                    });
+                } else {
+                    for (size_t i = 0; i < count; ++i) {
+                        out_ptr[i] = self.permute(start + i);
+                    }
+                }
+            }
+            return result;
+        }, py::arg("count"), py::arg("start") = 0)
+        .def("permute_range_u32", [](const cfm64::FeistelPermutation& self, size_t count, size_t start) {
+            auto result = py::array_t<uint32_t>(static_cast<py::ssize_t>(count));
+            uint32_t* out_ptr = result.mutable_unchecked<1>().mutable_data(0);
+            {
+                py::gil_scoped_release release;
+                constexpr size_t kParallelThreshold = 16384;
+                if (count >= kParallelThreshold) {
+                    PersistentThreadPool::instance().parallel_for(count, [&](size_t lo, size_t hi) {
+                        for (size_t i = lo; i < hi; ++i) {
+                            out_ptr[i] = static_cast<uint32_t>(self.permute(start + i));
+                        }
+                    });
+                } else {
+                    for (size_t i = 0; i < count; ++i) {
+                        out_ptr[i] = static_cast<uint32_t>(self.permute(start + i));
+                    }
+                }
+            }
+            return result;
+        }, py::arg("count"), py::arg("start") = 0)
+        .def("permute_compute", [](const cfm64::FeistelPermutation& self, size_t count, size_t start) {
+            uint64_t total = 0;
+            {
+                py::gil_scoped_release release;
+                constexpr size_t kParallelThreshold = 16384;
+                if (count >= kParallelThreshold) {
+                    const unsigned n_threads = PersistentThreadPool::instance().total_threads();
+                    std::vector<uint64_t> partials(n_threads, 0);
+                    const size_t chunk = (count + n_threads - 1) / n_threads;
+                    PersistentThreadPool::instance().parallel_for(count, [&](size_t lo, size_t hi) {
+                        const unsigned tid = static_cast<unsigned>(lo / chunk);
+                        uint64_t acc = 0;
+                        for (size_t i = lo; i < hi; ++i) {
+                            acc ^= self.permute(start + i);
+                        }
+                        partials[tid] = acc;
+                    });
+                    for (uint64_t p : partials) {
+                        total ^= p;
+                    }
+                } else {
+                    for (size_t i = 0; i < count; ++i) {
+                        total ^= self.permute(start + i);
+                    }
+                }
+            }
+            return total;
+        }, py::arg("count"), py::arg("start") = 0)
         .def("inverse_permute", &cfm64::FeistelPermutation::inverse_permute, py::arg("index"))
         .def("size", &cfm64::FeistelPermutation::size)
         .def("key", &cfm64::FeistelPermutation::key)
+        .def("state_bytes", &cfm64::FeistelPermutation::state_bytes)
         .def("__len__", &cfm64::FeistelPermutation::size)
         .def("__getitem__", &cfm64::FeistelPermutation::permute);
 

@@ -38,7 +38,8 @@ dependencies = [
 
 [project.optional-dependencies]
 torch = ["torch>=1.9"]
-all = ["torch>=1.9"]
+opencl = ["pyopencl>=2022.1"]
+all = ["torch>=1.9", "pyopencl>=2022.1"]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",

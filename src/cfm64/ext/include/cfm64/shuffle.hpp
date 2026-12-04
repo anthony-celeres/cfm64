@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <vector>
 #include <algorithm>
+#include <stdexcept>
 #include "feistel.hpp"
 
 namespace cfm64 {
@@ -40,7 +41,8 @@ public:
     BlockShuffle(size_t dataset_size, size_t block_size, uint64_t seed, size_t rounds = 4)
         : dataset_size_(dataset_size)
         , block_size_(block_size)
-        , num_blocks_((dataset_size + block_size - 1) / block_size)
+        , num_blocks_(block_size ? dataset_size / block_size + (dataset_size % block_size != 0)
+                                 : throw std::invalid_argument("block_size must be positive"))
         , seed_(seed)
         , rounds_(rounds)
         , block_order_(SplitMix64::derive_key(seed, 0), num_blocks_, rounds)
@@ -103,9 +105,12 @@ public:
     /** Shuffle a data array in-place using the intra-block permutation */
     template<typename T>
     void shuffle_block_inplace(size_t block_id, T* data, size_t count) const {
+        if (block_id >= num_blocks_)
+            throw std::out_of_range("block_id is outside the dataset");
+        const size_t n = get_block_size(block_id);
+        if (count < n || data == nullptr)
+            throw std::invalid_argument("a complete block is required");
         auto order = get_intra_block_order(block_id);
-        size_t n = std::min(count, order.size());
-
         std::vector<T> temp(data, data + n);
         for (size_t i = 0; i < n; ++i) {
             data[i] = temp[order[i]];

@@ -16,8 +16,10 @@
 #ifndef CFM64_FEISTEL_HPP
 #define CFM64_FEISTEL_HPP
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
+#include <vector>
 #include "splitmix64.hpp"
 
 namespace cfm64 {
@@ -25,22 +27,32 @@ namespace cfm64 {
 /**
  * Feistel Network Permutation
  *
- * Implements a balanced Feistel cipher structure for index permutation.
+ * Implements an unbalanced/balanced Feistel cipher structure for index permutation.
  * Uses cycle-walking to handle arbitrary domain sizes (not just powers of 2).
  */
 class FeistelPermutation {
 private:
+    static constexpr size_t kMaxInlineRounds = 16;
+
     uint64_t key_;          // The permutation seed/key
     size_t domain_size_;    // N - total number of items
-    size_t half_bits_;      // Bits for each half of the structure
-    uint64_t half_mask_;    // Mask for extracting half
+    size_t left_bits_;      // Bits for left half
+    size_t right_bits_;     // Bits for right half
+    uint64_t left_mask_;    // Mask for left half
+    uint64_t right_mask_;   // Mask for right half
     size_t rounds_;         // Number of Feistel rounds
+    std::array<uint64_t, kMaxInlineRounds> inline_keys_{};
+    std::vector<uint64_t> extra_keys_;
 
     /**
      * Round function using SplitMix64
      */
-    uint64_t round_function(uint64_t round_key, uint64_t input) const noexcept {
+    static uint64_t round_function(uint64_t round_key, uint64_t input) noexcept {
         return SplitMix64::hash(round_key, input);
+    }
+
+    const uint64_t* round_keys_ptr() const noexcept {
+        return (rounds_ <= kMaxInlineRounds) ? inline_keys_.data() : extra_keys_.data();
     }
 
 public:
@@ -51,11 +63,13 @@ public:
      * @param domain_size Total number of items (N)
      * @param rounds Number of Feistel rounds (default 4)
      */
-    FeistelPermutation(uint64_t seed, size_t domain_size, size_t rounds = 4) noexcept
+    FeistelPermutation(uint64_t seed, size_t domain_size, size_t rounds = 4)
         : key_(seed)
         , domain_size_(domain_size)
-        , half_bits_(0)
-        , half_mask_(0)
+        , left_bits_(0)
+        , right_bits_(0)
+        , left_mask_(0)
+        , right_mask_(0)
         , rounds_(rounds)
     {
         // total_bits = ceil(log2(domain_size)), computed with integer ops.
@@ -72,8 +86,20 @@ public:
             while (v > 0) { ++total_bits; v >>= 1; }
             if (total_bits < 1) total_bits = 1;
         }
-        half_bits_ = (total_bits + 1) / 2;
-        half_mask_ = (1ULL << half_bits_) - 1;
+        // Split total_bits into left and right halves without rounding up to
+        // an even bit-width, keeping the block domain at 2^total_bits (< 2x N).
+        left_bits_ = total_bits / 2;
+        right_bits_ = total_bits - left_bits_;
+        left_mask_ = (1ULL << left_bits_) - 1;
+        right_mask_ = (1ULL << right_bits_) - 1;
+
+        if (rounds_ > kMaxInlineRounds) {
+            extra_keys_.resize(rounds_);
+        }
+        uint64_t* keys = (rounds_ <= kMaxInlineRounds) ? inline_keys_.data() : extra_keys_.data();
+        for (size_t r = 0; r < rounds_; ++r) {
+            keys[r] = SplitMix64::hash(key_, r);
+        }
     }
 
     /**
@@ -88,24 +114,22 @@ public:
     size_t permute(size_t index) const noexcept {
         if (domain_size_ <= 1) return 0;
 
+        const uint64_t* keys = round_keys_ptr();
         size_t result = index;
 
         do {
-            uint64_t left = result >> half_bits_;
-            uint64_t right = result & half_mask_;
+            uint64_t left = result >> right_bits_;
+            uint64_t right = result & right_mask_;
 
             for (size_t r = 0; r < rounds_; ++r) {
-                uint64_t round_key = SplitMix64::hash(key_, r);
-                uint64_t f_out = round_function(round_key, right) & half_mask_;
-
-                uint64_t new_left = right;
-                uint64_t new_right = (left ^ f_out) & half_mask_;
-
-                left = new_left;
-                right = new_right;
+                if ((r & 1) == 0) {
+                    left = (left ^ round_function(keys[r], right)) & left_mask_;
+                } else {
+                    right = (right ^ round_function(keys[r], left)) & right_mask_;
+                }
             }
 
-            result = (left << half_bits_) | right;
+            result = (left << right_bits_) | right;
 
         } while (result >= domain_size_);
 
@@ -124,25 +148,24 @@ public:
     size_t inverse_permute(size_t index) const noexcept {
         if (domain_size_ <= 1) return 0;
 
+        const uint64_t* keys = round_keys_ptr();
         size_t result = index;
 
         do {
-            uint64_t left = result >> half_bits_;
-            uint64_t right = result & half_mask_;
+            uint64_t left = result >> right_bits_;
+            uint64_t right = result & right_mask_;
 
             // Apply Feistel rounds in REVERSE order
             for (size_t r = rounds_; r > 0; --r) {
-                uint64_t round_key = SplitMix64::hash(key_, r - 1);
-                uint64_t f_out = round_function(round_key, left) & half_mask_;
-
-                uint64_t new_right = left;
-                uint64_t new_left = (right ^ f_out) & half_mask_;
-
-                left = new_left;
-                right = new_right;
+                size_t idx = r - 1;
+                if ((idx & 1) == 0) {
+                    left = (left ^ round_function(keys[idx], right)) & left_mask_;
+                } else {
+                    right = (right ^ round_function(keys[idx], left)) & right_mask_;
+                }
             }
 
-            result = (left << half_bits_) | right;
+            result = (left << right_bits_) | right;
 
         } while (result >= domain_size_);
 
@@ -153,6 +176,9 @@ public:
     size_t size() const noexcept { return domain_size_; }
     uint64_t key() const noexcept { return key_; }
     size_t rounds() const noexcept { return rounds_; }
+    size_t state_bytes() const noexcept {
+        return sizeof(*this) + extra_keys_.capacity() * sizeof(uint64_t);
+    }
 };
 
 } // namespace cfm64
