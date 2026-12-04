@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CFM64 Architecture &amp; Data-Loading Flowchart</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.12);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      padding: 2rem 1.5rem 4rem;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 1.75rem;
+      padding-bottom: 1.25rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h1 {
+      font-size: 1.6rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.95rem;
+      margin-top: 0.25rem;
+    }
+
+    .actions {
+      display: flex;
+      gap: 0.6rem;
+    }
+
+    button {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 0.5rem 0.9rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    button:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      margin-bottom: 1.75rem;
+      overflow-x: auto;
+    }
+
+    .diagram-card {
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .diagram-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.75rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.45);
+    }
+
+    .diagram-hint {
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+
+    .zoom-controls {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .zoom-controls button {
+      padding: 0.35rem 0.7rem;
+      font-size: 0.85rem;
+      min-width: 2.1rem;
+    }
+
+    .zoom-level {
+      font-variant-numeric: tabular-nums;
+      font-size: 0.85rem;
+      color: var(--muted);
+      min-width: 3.4rem;
+      text-align: center;
+    }
+
+    .diagram-viewport {
+      position: relative;
+      height: 74vh;
+      min-height: 460px;
+      overflow: hidden;
+      cursor: grab;
+      user-select: none;
+      touch-action: none;
+    }
+
+    .diagram-viewport.dragging {
+      cursor: grabbing;
+    }
+
+    .diagram-stage {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 1.5rem;
+      transform-origin: 0 0;
+    }
+
+    .mermaid {
+      display: flex;
+      justify-content: center;
+    }
+
+    h2 {
+      font-size: 1.15rem;
+      font-weight: 600;
+      margin-bottom: 1rem;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 0.75rem 0.9rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      color: var(--accent);
+      font-weight: 600;
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.84em;
+      background: rgba(15, 23, 42, 0.7);
+      padding: 0.15em 0.4em;
+      border-radius: 4px;
+      color: #e2e8f0;
+    }
+
+    @media print {
+      body {
+        background: #ffffff;
+        color: #0f172a;
+        padding: 0;
+      }
+      .actions {
+        display: none;
+      }
+      .card {
+        background: #ffffff;
+        border-color: #cbd5e1;
+      }
+      code {
+        background: #f1f5f9;
+        color: #0f172a;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>CFM64 Data-Loading &amp; Training Flowchart</h1>
+        <p class="subtitle">
+          End-to-end flow from SSD block indexing and overlapped prefetching to two-level shuffling and PyTorch model training.
+        </p>
+      </div>
+      <div class="actions">
+        <button id="download-svg" type="button">Download SVG</button>
+        <button id="print-page" type="button">Print / Save PDF</button>
+      </div>
+    </header>
+
+    <section class="card diagram-card">
+      <div class="diagram-toolbar">
+        <span class="diagram-hint">Scroll to zoom &bull; Drag to pan</span>
+        <div class="zoom-controls">
+          <button id="zoom-out" type="button" title="Zoom out">&minus;</button>
+          <span class="zoom-level" id="zoom-level">100%</span>
+          <button id="zoom-in" type="button" title="Zoom in">+</button>
+          <button id="zoom-reset" type="button" title="Reset view">Reset</button>
+        </div>
+      </div>
+      <div class="diagram-viewport" id="diagram-viewport">
+        <div class="diagram-stage" id="diagram-stage">
+          <div class="mermaid" id="flowchart">
+flowchart TD
+    %% ── Initialization & Indexing ──
+    subgraph INIT ["1. Initialization & SSD Block Indexing (Main Thread)"]
+        A["TextBlockDataset.__init__()"] --> B["_build_or_load_block_table()"]
+        B --> C{"Valid .idx.txt cache?<br/>_read_index_cache()"}
+        C -- "Yes" --> D["Load _block_table:<br/>(start_byte, end_byte, count)"]
+        C -- "No (Scan SSD)" --> E["_scan_block_boundaries()<br/>Pack ~7 MB blocks (BLOCK_SIZE_BYTES)"]
+        E --> F["_write_index_cache()<br/>Save .idx.txt + SHA-256"]
+        F --> D
+        D --> G["CFM64Loader.__init__()<br/>Spawn 2 ThreadPoolExecutors (max_workers=1)"]
+        G --> T1["Thread: CFM_IOWorker<br/>(_io_executor)"]
+        G --> T2["Thread: CFM_ProcessWorker<br/>(_process_executor)"]
+    end
+
+    %% ── Epoch Setup ──
+    subgraph EPOCH ["2. Epoch Setup & Level-1 Permutation (Main Thread)"]
+        H["loader.set_epoch(epoch)<br/>O(1) state reset"] --> I["loader.__iter__() -> _iterate_batches()"]
+        I --> J["Derive keys via SplitMix64:<br/>epoch_key(), derive_key()"]
+        J --> K["Level 1 (Block Order):<br/>FeistelPermutation(block_key, num_blocks)<br/>[or np.random permutation]"]
+        K --> L["schedule_block(start_block)"]
+    end
+
+    %% ── Pipelined SSD Fetch & Processing ──
+    subgraph PIPELINE ["3. Overlapped Prefetch Pipeline (Background Threads)"]
+        L -->|"submit to CFM_IOWorker"| M["fetch_block(position)<br/>block_id = get_block_id(position)"]
+        M --> N["TextBlockDataset.load_block(block_id)"]
+        N --> O["_get_file_handle()<br/>(thread_local.handle)"]
+        O --> P["SSD Read:<br/>f.seek(start_byte) -> f.read(~7 MB)<br/>_check_source(f)"]
+        P --> Q["Split RAM buffer into records:<br/>_records(io.BytesIO(chunk))"]
+
+        Q -->|"io_future -> CFM_ProcessWorker"| R["process_block(position, io_future)"]
+        R --> S["Extract & transform items:<br/>dataset.get_item(block_data, j)<br/>(applies self.transform)"]
+    end
+
+    %% ── Intra-Block Shuffle, Batching & Training ──
+    subgraph TRAIN ["4. Level-2 Shuffle, Collation & Model Training (Main Thread)"]
+        S -->|"proc_fut.result() returns items"| U{"More blocks?<br/>(i + 1 < num_blocks)"}
+        U -- "Yes: prefetch next block" --> V["schedule_block(i + 1)<br/>(overlaps next SSD read)"]
+        V -.->|"async"| M
+        U -- "Current block items" --> W["Derive intra_key via<br/>SplitMix64.derive_key(intra_key_base, i)"]
+
+        W --> X{"intra_shuffle mode?"}
+        X -- "'hybrid' (default)" --> Y["np.random.default_rng(intra_key)<br/>.permutation(n_items)"]
+        X -- "'feistel' (ablation)" --> Z["FeistelPermutation.permute_range()<br/>(C++ PersistentThreadPool, up to 16 threads)"]
+
+        Y --> AA["Accumulate items[index]<br/>into current_batch"]
+        Z --> AA
+        AA --> AB{"len(current_batch)<br/>== batch_size?"}
+        AB -- "No" --> AA
+        AB -- "Yes (or final partial batch)" --> AC["collate_at(next_position)<br/>torch.utils.data.default_collate()<br/>Update _next_position checkpoint"]
+        AC --> AD["yield batch"]
+        AD --> AE["Model Training Step:<br/>for batch in loader: train(batch)"]
+    end
+
+    G --> H
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Thread &amp; Function Breakdown</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Thread / Executor</th>
+            <th>Source Location</th>
+            <th>Key Functions Executed</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Main Thread</strong></td>
+            <td><code>src/cfm64/loader.py</code></td>
+            <td>
+              <code>set_epoch()</code>, <code>_iterate_batches()</code>, <code>SplitMix64.epoch_key()</code>,
+              <code>FeistelPermutation.permute()</code> (Level 1), <code>schedule_block()</code>,
+              Level-2 intra-block shuffle (<code>np.random.default_rng</code> or <code>permute_range</code>),
+              <code>collate_at()</code> (<code>default_collate</code>), and PyTorch <code>train(batch)</code>.
+            </td>
+          </tr>
+          <tr>
+            <td><strong><code>CFM_IOWorker</code></strong><br />(<code>_io_executor</code>, 1 worker)</td>
+            <td><code>src/cfm64/loader.py</code><br /><code>src/cfm64/datasets.py</code></td>
+            <td>
+              <code>fetch_block()</code>, <code>TextBlockDataset.load_block()</code>,
+              <code>_get_file_handle()</code>, <code>f.seek()</code> + <code>f.read()</code> (~7 MB sequential SSD read),
+              <code>_check_source()</code>, <code>_records()</code>.
+            </td>
+          </tr>
+          <tr>
+            <td><strong><code>CFM_ProcessWorker</code></strong><br />(<code>_process_executor</code>, 1 worker)</td>
+            <td><code>src/cfm64/loader.py</code><br /><code>src/cfm64/datasets.py</code></td>
+            <td>
+              <code>process_block()</code>, <code>TextBlockDataset.get_item()</code> (record extraction &amp; <code>self.transform</code>).
+            </td>
+          </tr>
+          <tr>
+            <td><strong>C++ <code>PersistentThreadPool</code></strong><br />(up to 16 <code>std::thread</code>s, ablation mode)</td>
+            <td><code>src/cfm64/ext/bindings.cpp</code><br /><code>src/cfm64/shuffle.py</code></td>
+            <td>
+              Parallelized <code>permute_range()</code> / <code>permute_range_u32()</code> when <code>intra_shuffle="feistel"</code>.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: "dark",
+      flowchart: {
+        useMaxWidth: true,
+        htmlLabels: true,
+        curve: "basis"
+      }
+    });
+
+    document.getElementById("print-page").addEventListener("click", () => {
+      window.print();
+    });
+
+    // Zoom & pan controls
+    const viewport = document.getElementById("diagram-viewport");
+    const stage = document.getElementById("diagram-stage");
+    const zoomLevelEl = document.getElementById("zoom-level");
+
+    let scale = 1;
+    let panX = 0;
+    let panY = 0;
+    let isDragging = false;
+    let startX = 0;
+    let startY = 0;
+
+    const MIN_SCALE = 0.3;
+    const MAX_SCALE = 4;
+
+    function applyTransform() {
+      stage.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+      zoomLevelEl.textContent = `${Math.round(scale * 100)}%`;
+    }
+
+    function zoomAt(factor, clientX, clientY) {
+      const rect = viewport.getBoundingClientRect();
+      const offsetX = clientX - rect.left;
+      const offsetY = clientY - rect.top;
+
+      const nextScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale * factor));
+      const ratio = nextScale / scale;
+
+      panX = offsetX - (offsetX - panX) * ratio;
+      panY = offsetY - (offsetY - panY) * ratio;
+      scale = nextScale;
+      applyTransform();
+    }
+
+    function zoomCenter(factor) {
+      const rect = viewport.getBoundingClientRect();
+      zoomAt(factor, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    }
+
+    document.getElementById("zoom-in").addEventListener("click", () => zoomCenter(1.2));
+    document.getElementById("zoom-out").addEventListener("click", () => zoomCenter(1 / 1.2));
+    document.getElementById("zoom-reset").addEventListener("click", () => {
+      scale = 1;
+      panX = 0;
+      panY = 0;
+      applyTransform();
+    });
+
+    viewport.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      zoomAt(factor, e.clientX, e.clientY);
+    }, { passive: false });
+
+    viewport.addEventListener("pointerdown", (e) => {
+      isDragging = true;
+      startX = e.clientX - panX;
+      startY = e.clientY - panY;
+      viewport.classList.add("dragging");
+      viewport.setPointerCapture(e.pointerId);
+    });
+
+    viewport.addEventListener("pointermove", (e) => {
+      if (!isDragging) return;
+      panX = e.clientX - startX;
+      panY = e.clientY - startY;
+      applyTransform();
+    });
+
+    function stopDrag(e) {
+      if (!isDragging) return;
+      isDragging = false;
+      viewport.classList.remove("dragging");
+      if (viewport.hasPointerCapture(e.pointerId)) {
+        viewport.releasePointerCapture(e.pointerId);
+      }
+    }
+
+    viewport.addEventListener("pointerup", stopDrag);
+    viewport.addEventListener("pointercancel", stopDrag);
+
+    document.getElementById("download-svg").addEventListener("click", () => {
+      const svg = document.querySelector("#flowchart svg");
+      if (!svg) return;
+      const serializer = new XMLSerializer();
+      const source = serializer.serializeToString(svg);
+      const blob = new Blob([source], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "cfm64_flowchart.svg";
+      link.click();
+      URL.revokeObjectURL(url);
+    });
+  </script>
+</body>
+</html>
