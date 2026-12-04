@@ -48,6 +48,9 @@ dev = [
     "pybind11>=2.11",
 ]
 
+[project.gui-scripts]
+cfm64-gui = "cfm64.gui:main"
+
 [project.urls]
 Homepage = "https://github.com/CFM64-project/CFM64"
 Documentation = "https://github.com/CFM64-project/CFM64#readme"
